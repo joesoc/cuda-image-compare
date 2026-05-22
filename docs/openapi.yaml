@@ -1,0 +1,730 @@
+openapi: "3.1.0"
+
+info:
+  title: Image MSE Comparison API
+  version: "1.0.0"
+  description: |
+    GPU-accelerated image similarity service built on a CUDA kernel (v4 optimised
+    reduction) wrapped by FastAPI.
+
+    ## How jobs are processed
+
+    Every `/compare` request is registered as a **job** and placed in a
+    queue backed by an `asyncio.Semaphore`.  The semaphore size is set by
+    `max_concurrent_threads` in `api/config.json` (or the
+    `MAX_CONCURRENT_THREADS` environment variable).  When all thread slots
+    are occupied the incoming request suspends until a slot is free — the
+    HTTP connection stays open and the response is returned once the job
+    completes.
+
+    ## Disk persistence
+
+    | File | Contents |
+    |------|----------|
+    | `api/logs/jobs.jsonl` | One JSON line per finished job (appended) |
+    | `api/logs/perf_counters.jsonl` | One JSON line per thread-exhaustion event |
+    | `api/logs/perf_summary.json` | Rolling summary, overwritten after each event |
+
+  contact:
+    name: Project Repository
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:8000
+    description: Local development server
+
+tags:
+  - name: Health
+    description: Liveness and GPU readiness
+  - name: Comparison
+    description: Submit image comparison jobs
+  - name: Queue
+    description: Real-time queue state and per-job tracking
+  - name: Performance
+    description: Thread-exhaustion counters and performance metrics
+
+# ── Reusable schemas ──────────────────────────────────────────────────────────
+components:
+  schemas:
+
+    # ── Job ──────────────────────────────────────────────────────────────────
+    JobStatus:
+      type: string
+      enum: [queued, processing, completed, failed]
+      description: Current lifecycle state of a job.
+
+    JobMeta:
+      type: object
+      description: Timing and tracking metadata embedded in every `/compare` response.
+      required:
+        - job_id
+        - job_number
+        - queue_position_at_submit
+      properties:
+        job_id:
+          type: string
+          format: uuid
+          description: Unique identifier for this job (UUID v4).
+          example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+        job_number:
+          type: integer
+          description: Monotonically increasing integer assigned at submission (1-based).
+          example: 7
+        queue_position_at_submit:
+          type: integer
+          description: >
+            Number of jobs that were already active or queued when this job
+            was submitted.  0 means it started immediately.
+          example: 2
+        queue_wait_seconds:
+          type: number
+          format: float
+          nullable: true
+          description: Seconds spent waiting for a free thread slot.
+          example: 4.821
+        processing_seconds:
+          type: number
+          format: float
+          nullable: true
+          description: Seconds the CUDA binary was actually executing.
+          example: 1.034
+        total_seconds:
+          type: number
+          format: float
+          nullable: true
+          description: Wall-clock seconds from submission to completion.
+          example: 5.855
+
+    JobDetail:
+      type: object
+      description: Full job record as returned by the queue endpoints.
+      required:
+        - job_id
+        - job_number
+        - status
+        - image1_filename
+        - image2_filename
+        - queue_position_at_submit
+        - created_at
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        job_number:
+          type: integer
+        status:
+          $ref: "#/components/schemas/JobStatus"
+        image1_filename:
+          type: string
+          example: "photo_a.jpg"
+        image2_filename:
+          type: string
+          example: "photo_b.png"
+        queue_position_at_submit:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+          description: ISO 8601 UTC timestamp when the job was registered.
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: ISO 8601 UTC timestamp when processing began.
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: ISO 8601 UTC timestamp when the job completed or failed.
+        queue_wait_seconds:
+          type: number
+          format: float
+          nullable: true
+        processing_seconds:
+          type: number
+          format: float
+          nullable: true
+        total_seconds:
+          type: number
+          format: float
+          nullable: true
+        result:
+          $ref: "#/components/schemas/ComparisonResult"
+          nullable: true
+          description: Populated only when status is `completed`.
+        error:
+          type: string
+          nullable: true
+          description: Error message populated only when status is `failed`.
+
+    # ── Comparison result (from CUDA binary) ─────────────────────────────────
+    ComparisonResult:
+      type: object
+      description: >
+        Raw output produced by the `image_compare_v4` CUDA binary plus the
+        `job` timing block injected by the API layer.
+      required:
+        - mse
+        - cpu_time_ms
+        - gpu_time_ms
+        - speedup
+        - width
+        - height
+        - channels
+        - job
+      properties:
+        mse:
+          type: number
+          format: float
+          description: >
+            Mean Squared Error between the two images computed on the GPU.
+            Lower is more similar; 0 means identical.
+          example: 312.45678900
+        cpu_time_ms:
+          type: number
+          format: float
+          description: Time taken for the reference CPU MSE calculation (milliseconds).
+          example: 48.271
+        gpu_time_ms:
+          type: number
+          format: float
+          description: Time taken for the GPU MSE kernel (milliseconds).
+          example: 1.034
+        speedup:
+          type: number
+          format: float
+          description: cpu_time_ms / gpu_time_ms.
+          example: 46.68
+        width:
+          type: integer
+          description: Width of the compared images in pixels (after auto-resize).
+          example: 1920
+        height:
+          type: integer
+          description: Height of the compared images in pixels (after auto-resize).
+          example: 1080
+        channels:
+          type: integer
+          description: Number of colour channels (e.g. 3 for RGB, 4 for RGBA).
+          example: 3
+        job:
+          $ref: "#/components/schemas/JobMeta"
+
+    # ── Queue / stats ─────────────────────────────────────────────────────────
+    QueueStatus:
+      type: object
+      required:
+        - active_jobs
+        - queued_jobs
+        - max_concurrent_threads
+        - threads_in_use
+        - threads_available
+        - total_submitted
+        - total_completed
+        - total_failed
+        - active_job_ids
+        - queued_job_ids
+      properties:
+        active_jobs:
+          type: integer
+          description: Number of jobs currently executing.
+        queued_jobs:
+          type: integer
+          description: Number of jobs waiting for a free thread slot.
+        max_concurrent_threads:
+          type: integer
+          description: Configured semaphore size (from config.json / env-var).
+        threads_in_use:
+          type: integer
+          description: Thread slots currently occupied.
+        threads_available:
+          type: integer
+          description: Thread slots currently free (max_concurrent_threads − threads_in_use).
+        total_submitted:
+          type: integer
+          description: Total jobs submitted since server start.
+        total_completed:
+          type: integer
+          description: Total jobs that finished successfully.
+        total_failed:
+          type: integer
+          description: Total jobs that ended in an error.
+        active_job_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: UUIDs of currently executing jobs.
+        queued_job_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: UUIDs of jobs waiting in the queue, oldest first.
+
+    TimingAgg:
+      type: object
+      description: Aggregate timing statistics (avg / min / max).
+      properties:
+        avg:
+          type: number
+          format: float
+          nullable: true
+        min:
+          type: number
+          format: float
+          nullable: true
+        max:
+          type: number
+          format: float
+          nullable: true
+
+    QueueStats:
+      type: object
+      required:
+        - total_jobs
+        - completed
+        - failed
+        - active
+        - queued
+        - processing_seconds
+        - queue_wait_seconds
+      properties:
+        total_jobs:
+          type: integer
+        completed:
+          type: integer
+        failed:
+          type: integer
+        active:
+          type: integer
+        queued:
+          type: integer
+        processing_seconds:
+          $ref: "#/components/schemas/TimingAgg"
+          description: Aggregate CUDA execution time across completed jobs.
+        queue_wait_seconds:
+          $ref: "#/components/schemas/TimingAgg"
+          description: Aggregate queue-wait time across completed and failed jobs.
+
+    PerfSummary:
+      type: object
+      description: >
+        In-memory performance counters.  Thread-exhaustion events are
+        written to `logs/perf_counters.jsonl`; this summary is written
+        to `logs/perf_summary.json` after every exhaustion event.
+      required:
+        - max_concurrent_threads
+        - total_jobs_submitted
+        - total_jobs_completed
+        - total_jobs_failed
+        - currently_active
+        - currently_queued
+        - peak_active_threads
+        - peak_queue_depth
+        - thread_exhaustion_count
+      properties:
+        max_concurrent_threads:
+          type: integer
+        total_jobs_submitted:
+          type: integer
+        total_jobs_completed:
+          type: integer
+        total_jobs_failed:
+          type: integer
+        currently_active:
+          type: integer
+        currently_queued:
+          type: integer
+        peak_active_threads:
+          type: integer
+          description: Highest number of simultaneous active jobs observed since start.
+        peak_queue_depth:
+          type: integer
+          description: Deepest the queue has ever been since start.
+        thread_exhaustion_count:
+          type: integer
+          description: Number of times all thread slots were busy at submission time.
+        perf_counters_log:
+          type: string
+          description: Absolute path of the perf_counters.jsonl file.
+        perf_summary_file:
+          type: string
+          description: Absolute path of the perf_summary.json file.
+
+    ExhaustionEvent:
+      type: object
+      description: Single thread-exhaustion event written to perf_counters.jsonl.
+      required:
+        - event
+        - timestamp
+        - exhaustion_count
+        - active_threads
+        - max_threads
+        - queued_jobs
+        - triggering_job_id
+        - triggering_job_number
+      properties:
+        event:
+          type: string
+          enum: [thread_exhaustion]
+        timestamp:
+          type: string
+          format: date-time
+          description: ISO 8601 UTC timestamp when the exhaustion was detected.
+        exhaustion_count:
+          type: integer
+          description: Cumulative exhaustion event counter at the time of this event.
+        active_threads:
+          type: integer
+          description: Number of thread slots occupied at the time of detection.
+        max_threads:
+          type: integer
+          description: Configured maximum concurrent threads.
+        queued_jobs:
+          type: integer
+          description: Jobs already in the queue at the time of detection.
+        triggering_job_id:
+          type: string
+          format: uuid
+          description: Job ID of the submission that triggered the event.
+        triggering_job_number:
+          type: integer
+          description: Sequential job number of the triggering submission.
+
+    GpuInfo:
+      type: object
+      required: [id, name, memory_total_mb, memory_free_mb, memory_used_mb,
+                 gpu_utilization_pct, memory_utilization_pct]
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+          example: "NVIDIA GeForce RTX 4090"
+        memory_total_mb:
+          type: integer
+        memory_free_mb:
+          type: integer
+        memory_used_mb:
+          type: integer
+        gpu_utilization_pct:
+          type: integer
+          description: GPU core utilisation percentage (0–100).
+        memory_utilization_pct:
+          type: integer
+          description: GPU memory-bus utilisation percentage (0–100).
+
+    ErrorDetail:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: string
+          description: Human-readable error message.
+          example: "CUDA program failed: illegal memory access"
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+paths:
+
+  # ── Health ──────────────────────────────────────────────────────────────────
+  /health:
+    get:
+      operationId: health
+      summary: Liveness check
+      tags: [Health]
+      description: >
+        Returns `{"status": "healthy"}`.  Use this for load-balancer or
+        container health probes.
+      responses:
+        "200":
+          description: Server is running.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: healthy
+                  gpu_available:
+                    type: boolean
+                    example: true
+
+  /gpu-specs:
+    get:
+      operationId: getGpuSpecs
+      summary: GPU hardware information
+      tags: [Health]
+      description: >
+        Queries NVML for the name, memory layout, and current utilisation of
+        every GPU visible to the process.
+      responses:
+        "200":
+          description: GPU information retrieved successfully.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gpu_count, gpus]
+                properties:
+                  gpu_count:
+                    type: integer
+                    example: 1
+                  gpus:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GpuInfo"
+        "500":
+          description: NVML query failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorDetail"
+
+  # ── Comparison ───────────────────────────────────────────────────────────────
+  /compare:
+    post:
+      operationId: compareImages
+      summary: Submit an image comparison job
+      tags: [Comparison]
+      description: |
+        Uploads two images, queues a GPU comparison job, and returns the result
+        once processing completes.
+
+        **Queue behaviour**: if all `max_concurrent_threads` slots are occupied
+        the HTTP request is held open until a slot is free.  The response always
+        includes a `job` block with queue and timing metadata.
+
+        **Image handling**: both images are auto-resized by the CUDA binary to
+        the same dimensions before comparison if they differ in size.
+
+        **Limits**: each file must be ≤ 20 MB.  Accepted MIME types: `image/*`.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image1, image2]
+              properties:
+                image1:
+                  type: string
+                  format: binary
+                  description: First image (any format supported by stb_image).
+                image2:
+                  type: string
+                  format: binary
+                  description: Second image (any format supported by stb_image).
+      responses:
+        "200":
+          description: Comparison completed successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComparisonResult"
+              example:
+                mse: 312.45678900
+                cpu_time_ms: 48.271
+                gpu_time_ms: 1.034
+                speedup: 46.68
+                width: 1920
+                height: 1080
+                channels: 3
+                job:
+                  job_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                  job_number: 7
+                  queue_position_at_submit: 2
+                  queue_wait_seconds: 4.821
+                  processing_seconds: 1.034
+                  total_seconds: 5.855
+        "400":
+          description: Invalid file type or file too large.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorDetail"
+        "500":
+          description: CUDA binary failed or output could not be parsed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorDetail"
+        "504":
+          description: CUDA binary did not respond within 60 seconds.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorDetail"
+
+  # ── Queue ────────────────────────────────────────────────────────────────────
+  /queue/status:
+    get:
+      operationId: getQueueStatus
+      summary: Live queue snapshot
+      tags: [Queue]
+      description: >
+        Returns a real-time view of the queue: how many jobs are active,
+        how many are waiting, thread slot usage, and running totals.
+      responses:
+        "200":
+          description: Queue status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueueStatus"
+
+  /queue/stats:
+    get:
+      operationId: getQueueStats
+      summary: Aggregate timing statistics
+      tags: [Queue]
+      description: >
+        Returns avg / min / max processing time and queue-wait time computed
+        over all in-memory jobs.  Values are `null` if no jobs have finished yet.
+      responses:
+        "200":
+          description: Timing statistics.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueueStats"
+
+  /queue/jobs:
+    get:
+      operationId: listJobs
+      summary: List all in-memory jobs
+      tags: [Queue]
+      description: >
+        Returns every job tracked since the server started, newest first.
+        Use the optional `status` query parameter to filter results.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/JobStatus"
+          description: >
+            Filter to only jobs in the given state.
+            Omit to return jobs in all states.
+          example: "queued"
+      responses:
+        "200":
+          description: List of jobs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/JobDetail"
+
+  /queue/jobs/{job_id}:
+    get:
+      operationId: getJob
+      summary: Get a single job by ID
+      tags: [Queue]
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: UUID of the job.
+          example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+      responses:
+        "200":
+          description: Job found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobDetail"
+        "404":
+          description: No job with that ID in the current server session.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorDetail"
+
+  /queue/log:
+    get:
+      operationId: getJobLog
+      summary: Read persisted job log from disk
+      tags: [Queue]
+      description: >
+        Returns entries from `api/logs/jobs.jsonl`.  Unlike `/queue/jobs`,
+        this log persists across server restarts.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 10000
+          description: Maximum number of log entries to return (most recent first).
+      responses:
+        "200":
+          description: Log entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/JobDetail"
+
+  # ── Performance ───────────────────────────────────────────────────────────────
+  /queue/perf:
+    get:
+      operationId: getPerfSummary
+      summary: In-memory performance counters
+      tags: [Performance]
+      description: |
+        Returns live performance counters including:
+
+        - **thread_exhaustion_count** — how many times all slots were busy at
+          submission time (triggers a WARNING log line and an entry in
+          `logs/perf_counters.jsonl`).
+        - **peak_active_threads** — highest observed simultaneous job count.
+        - **peak_queue_depth** — deepest the waiting queue has ever been.
+
+        The same data is written to `api/logs/perf_summary.json` after every
+        exhaustion event.
+      responses:
+        "200":
+          description: Performance counters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PerfSummary"
+
+  /queue/perf/log:
+    get:
+      operationId: getPerfLog
+      summary: Thread-exhaustion event log
+      tags: [Performance]
+      description: >
+        Returns the most recent thread-exhaustion events from
+        `api/logs/perf_counters.jsonl`.  Each entry was written when a job
+        arrived and found all `max_concurrent_threads` slots occupied.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 10000
+          description: Maximum number of events to return (most recent first).
+      responses:
+        "200":
+          description: Exhaustion events.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ExhaustionEvent"
