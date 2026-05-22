@@ -1,0 +1,6 @@
+{
+  "max_concurrent_threads": 2,
+  "description": {
+    "max_concurrent_threads": "Maximum number of image comparison jobs that may run simultaneously. Increase for multi-GPU / multi-core setups. The environment variable MAX_CONCURRENT_THREADS overrides this value at runtime."
+  }
+}
